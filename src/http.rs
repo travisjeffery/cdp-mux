@@ -101,6 +101,14 @@ pub async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpReque
     let request_line = lines
         .next()
         .ok_or(HttpReadError::Malformed("missing request line"))?;
+    if request_line
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return Err(HttpReadError::Malformed(
+            "invalid control character in request line",
+        ));
+    }
 
     let mut parts = request_line.split(' ');
     let method = parts
@@ -145,6 +153,11 @@ pub async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpReque
                 .any(|b| b <= 0x20 || b >= 0x7f || b == b':' || b == b' ')
         {
             return Err(HttpReadError::Malformed("invalid HTTP header name"));
+        }
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(HttpReadError::Malformed(
+                "invalid control character in HTTP header value",
+            ));
         }
         let value = value.trim_matches([' ', '\t']);
         headers.push((name.to_string(), value.to_string()));
@@ -326,34 +339,109 @@ pub async fn http_get(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP write timed out"))??;
 
-    let mut raw = Vec::new();
-    timeout(io_timeout, async {
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            if raw.len() + n > MAX_CLIENT_RESPONSE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP response exceeded size limit",
-                ));
-            }
-            raw.extend_from_slice(&chunk[..n]);
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP read timed out"))??;
+    let resp = timeout(io_timeout, read_http_response(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP read timed out"))??;
 
-    parse_http_response(&raw)
+    Ok(resp)
 }
 
-fn parse_http_response(raw: &[u8]) -> io::Result<HttpResponse> {
-    let header_end = find_header_end(raw)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let head = std::str::from_utf8(&raw[..header_end])
+#[derive(Debug)]
+struct ResponseHead {
+    status: u16,
+    is_chunked: bool,
+    content_length: Option<usize>,
+}
+
+async fn read_http_response(stream: &mut TcpStream) -> io::Result<HttpResponse> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() > MAX_REQUEST_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceeded size limit",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading HTTP response headers",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = parse_response_head(&raw[..header_end])?;
+    let mut body_buf = raw[header_end + 4..].to_vec();
+
+    if matches!(head.status, 100..=199 | 204 | 304) {
+        return Ok(HttpResponse {
+            status: head.status,
+            body: Vec::new(),
+        });
+    }
+
+    if head.is_chunked {
+        let body = read_chunked_body(stream, &mut body_buf).await?;
+        return Ok(HttpResponse {
+            status: head.status,
+            body,
+        });
+    }
+
+    if let Some(len) = head.content_length {
+        if len > MAX_CLIENT_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response exceeded size limit",
+            ));
+        }
+        while body_buf.len() < len {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF before Content-Length bytes received",
+                ));
+            }
+            let remaining = len - body_buf.len();
+            body_buf.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        body_buf.truncate(len);
+        return Ok(HttpResponse {
+            status: head.status,
+            body: body_buf,
+        });
+    }
+
+    // No Content-Length and not chunked: read until EOF.
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if body_buf.len() + n > MAX_CLIENT_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response exceeded size limit",
+            ));
+        }
+        body_buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(HttpResponse {
+        status: head.status,
+        body: body_buf,
+    })
+}
+
+fn parse_response_head(head_bytes: &[u8]) -> io::Result<ResponseHead> {
+    let head = std::str::from_utf8(head_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP response"))?;
     let mut lines = head.split("\r\n");
     let status_line = lines
@@ -376,25 +464,138 @@ fn parse_http_response(raw: &[u8]) -> io::Result<HttpResponse> {
             {
                 is_chunked = true;
             } else if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = v.parse::<usize>() {
-                    content_length = Some(len);
+                let len = v.parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "conflicting Content-Length headers",
+                        ));
+                    }
                 }
+                content_length = Some(len);
             }
         }
     }
 
+    Ok(ResponseHead {
+        status,
+        is_chunked,
+        content_length,
+    })
+}
+
+async fn read_chunked_body(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let crlf_pos = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > MAX_REQUEST_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk size line exceeded limit",
+                ));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated chunked HTTP body",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&buf[..crlf_pos])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid hex chunk size"))?;
+        buf.drain(..crlf_pos + 2);
+
+        if size == 0 {
+            // Consume trailing headers (if any) terminated by an empty line (`\r\n`).
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    buf.drain(..2);
+                    break;
+                }
+                if let Some(end) = find_header_end(buf) {
+                    buf.drain(..end + 4);
+                    break;
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() + n > MAX_REQUEST_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked trailer exceeded limit",
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            return Ok(out);
+        }
+
+        if out.len().saturating_add(size) > MAX_CLIENT_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP chunked response exceeded size limit",
+            ));
+        }
+
+        let need = size + 2;
+        while buf.len() < need {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated chunk payload",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        if &buf[size..size + 2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk payload",
+            ));
+        }
+        out.extend_from_slice(&buf[..size]);
+        buf.drain(..need);
+    }
+}
+
+#[cfg(test)]
+fn parse_http_response(raw: &[u8]) -> io::Result<HttpResponse> {
+    let header_end = find_header_end(raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let head = parse_response_head(&raw[..header_end])?;
     let raw_body = &raw[header_end + 4..];
-    let body = if is_chunked {
+    let body = if head.is_chunked {
         decode_chunked(raw_body)?
-    } else if let Some(len) = content_length {
+    } else if let Some(len) = head.content_length {
         raw_body[..raw_body.len().min(len)].to_vec()
     } else {
         raw_body.to_vec()
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status: head.status,
+        body,
+    })
 }
 
+#[cfg(test)]
 fn decode_chunked(mut input: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {

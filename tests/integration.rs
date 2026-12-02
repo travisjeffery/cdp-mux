@@ -59,6 +59,9 @@ struct MockUpstream {
     ws_url: String,
     http_url: String,
     recorded: Arc<Mutex<Vec<RecordedCommand>>>,
+    targets: Arc<Mutex<HashMap<String, MockTarget>>>,
+    fail_get_targets: Arc<Mutex<bool>>,
+    attach_url_override: Arc<Mutex<Option<(String, String)>>>,
     push_event_tx: mpsc::UnboundedSender<Value>,
     close_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -72,6 +75,17 @@ impl MockUpstream {
 
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_clone = Arc::clone(&recorded);
+        let targets_shared = Arc::new(Mutex::new(
+            targets
+                .into_iter()
+                .map(|t| (t.target_id.clone(), t))
+                .collect::<HashMap<String, MockTarget>>(),
+        ));
+        let targets_clone = Arc::clone(&targets_shared);
+        let fail_get_targets = Arc::new(Mutex::new(false));
+        let fail_get_targets_clone = Arc::clone(&fail_get_targets);
+        let attach_url_override = Arc::new(Mutex::new(None));
+        let attach_url_override_clone = Arc::clone(&attach_url_override);
         let (push_event_tx, push_event_rx) = mpsc::unbounded_channel::<Value>();
         let push_event_rx = Arc::new(tokio::sync::Mutex::new(push_event_rx));
         let (close_tx, close_rx) = oneshot::channel::<()>();
@@ -82,10 +96,6 @@ impl MockUpstream {
             let mut session_seq: u64 = 1;
             let mut ctx_seq: u64 = 1;
             let mut target_seq: u64 = 100;
-            let targets_map: HashMap<String, MockTarget> = targets
-                .into_iter()
-                .map(|t| (t.target_id.clone(), t))
-                .collect();
 
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -191,10 +201,51 @@ impl MockUpstream {
                                     }
                                 }),
                                 "Target.getTargets" => {
-                                    let list: Vec<Value> = targets_map.values().map(MockTarget::to_json).collect();
+                                    if *fail_get_targets_clone.lock().unwrap() {
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": -32000, "message": "getTargets failed" }
+                                        })
+                                    } else {
+                                        let list: Vec<Value> = targets_clone
+                                            .lock()
+                                            .unwrap()
+                                            .values()
+                                            .map(MockTarget::to_json)
+                                            .collect();
+                                        json!({
+                                            "id": id,
+                                            "result": { "targetInfos": list }
+                                        })
+                                    }
+                                }
+                                "Target.setAutoAttach" => {
+                                    if session_id.is_none()
+                                        && params.get("autoAttach").and_then(Value::as_bool) == Some(true)
+                                    {
+                                        let existing: Vec<MockTarget> = targets_clone
+                                            .lock()
+                                            .unwrap()
+                                            .values()
+                                            .cloned()
+                                            .collect();
+                                        for t in existing {
+                                            let sid = format!("S{session_seq}");
+                                            session_seq += 1;
+                                            let attached_ev = json!({
+                                                "method": "Target.attachedToTarget",
+                                                "params": {
+                                                    "sessionId": sid,
+                                                    "targetInfo": t.to_json(),
+                                                    "waitingForDebugger": false
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(attached_ev.to_string().into())).await;
+                                        }
+                                    }
                                     json!({
                                         "id": id,
-                                        "result": { "targetInfos": list }
+                                        "result": {}
                                     })
                                 }
                                 "Target.attachToTarget" => {
@@ -202,7 +253,9 @@ impl MockUpstream {
                                     let sid = format!("S{session_seq}");
                                     session_seq += 1;
                                     if emit_attached_before_response {
-                                        let info = targets_map
+                                        let mut info = targets_clone
+                                            .lock()
+                                            .unwrap()
                                             .get(&tid)
                                             .map(MockTarget::to_json)
                                             .unwrap_or_else(|| json!({
@@ -211,6 +264,13 @@ impl MockUpstream {
                                                 "title": "",
                                                 "url": "about:blank"
                                             }));
+                                        if let Some((ref ov_tid, ref ov_url)) =
+                                            *attach_url_override_clone.lock().unwrap()
+                                        {
+                                            if ov_tid == &tid {
+                                                info["url"] = json!(ov_url);
+                                            }
+                                        }
                                         let attached_ev = json!({
                                             "method": "Target.attachedToTarget",
                                             "params": {
@@ -276,9 +336,28 @@ impl MockUpstream {
             ws_url,
             http_url,
             recorded,
+            targets: targets_shared,
+            fail_get_targets,
+            attach_url_override,
             push_event_tx,
             close_tx: Mutex::new(Some(close_tx)),
         }
+    }
+
+    fn set_targets(&self, targets: Vec<MockTarget>) {
+        let mut guard = self.targets.lock().unwrap();
+        guard.clear();
+        for t in targets {
+            guard.insert(t.target_id.clone(), t);
+        }
+    }
+
+    fn set_fail_get_targets(&self, fail: bool) {
+        *self.fail_get_targets.lock().unwrap() = fail;
+    }
+
+    fn set_attach_url_override(&self, ov: Option<(String, String)>) {
+        *self.attach_url_override.lock().unwrap() = ov;
     }
 
     fn commands(&self) -> Vec<RecordedCommand> {
@@ -1564,5 +1643,617 @@ async fn cli_daemon_status_stop_and_upstream_failure_exit_code() {
     );
     assert!(!state_path2.exists());
 
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn concurrent_auto_attach_clients_no_storm_and_sync_existing_targets() {
+    // Reproduces real Chrome ordering where Target.attachedToTarget arrives BEFORE the
+    // Target.attachToTarget response across >=2 browser-level Target.setAutoAttach clients.
+    let upstream = MockUpstream::start(
+        vec![MockTarget {
+            target_id: "T_PUBLIC".into(),
+            target_type: "page".into(),
+            title: "Docs".into(),
+            url: "https://docs.example.com/guide".into(),
+        }],
+        true,
+    )
+    .await;
+    let server = start_mux(
+        &upstream,
+        None,
+        false,
+        false,
+        UrlFilter::default(),
+        Arc::new(AuditLogger::disabled()),
+        StateFileConfig::Disabled,
+    )
+    .await;
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/browser", server.port());
+
+    let (mut client_a, _) = connect_async(&ws_url).await.unwrap();
+    let (mut client_b, _) = connect_async(&ws_url).await.unwrap();
+
+    // Client A enables browser-level auto-attach -> receives existing T_PUBLIC attachedToTarget.
+    client_a
+        .send(Message::Text(
+            json!({
+                "id": 1,
+                "method": "Target.setAutoAttach",
+                "params": { "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let mut sid_a1 = None;
+    let mut got_a_resp = false;
+    while !got_a_resp || sid_a1.is_none() {
+        let msg = ws_next_json(&mut client_a).await;
+        if msg.get("method").and_then(Value::as_str) == Some("Target.attachedToTarget") {
+            assert_eq!(msg["params"]["targetInfo"]["targetId"], "T_PUBLIC");
+            sid_a1 = Some(msg["params"]["sessionId"].as_str().unwrap().to_string());
+        } else if msg.get("id") == Some(&json!(1)) {
+            got_a_resp = true;
+        }
+    }
+    let sid_a1 = sid_a1.unwrap();
+
+    // Client B enables browser-level auto-attach -> must NOT forward a duplicate setAutoAttach
+    // upstream, MUST receive an isolated Target.attachedToTarget for existing T_PUBLIC before its
+    // response resolves, and MUST NOT trigger an attach storm.
+    client_b
+        .send(Message::Text(
+            json!({
+                "id": 1,
+                "method": "Target.setAutoAttach",
+                "params": { "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let mut sid_b1 = None;
+    let mut got_b_resp = false;
+    let mut attached_before_resp = false;
+    while !got_b_resp {
+        let msg = ws_next_json(&mut client_b).await;
+        if msg.get("method").and_then(Value::as_str) == Some("Target.attachedToTarget") {
+            assert_eq!(msg["params"]["targetInfo"]["targetId"], "T_PUBLIC");
+            sid_b1 = Some(msg["params"]["sessionId"].as_str().unwrap().to_string());
+            attached_before_resp = true;
+        } else if msg.get("id") == Some(&json!(1)) {
+            got_b_resp = true;
+        }
+    }
+    let sid_b1 = sid_b1.expect("2nd auto-attach client must receive existing target");
+    assert!(attached_before_resp);
+    assert_ne!(sid_a1, sid_b1);
+
+    // Wait briefly and verify no attach storm and only 1 upstream Target.setAutoAttach(true).
+    sleep(Duration::from_millis(100)).await;
+    let cmds = upstream.commands();
+    let set_auto_count = cmds
+        .iter()
+        .filter(|c| c.method == "Target.setAutoAttach" && c.params["autoAttach"] == json!(true))
+        .count();
+    assert_eq!(
+        set_auto_count, 1,
+        "must not forward duplicate setAutoAttach"
+    );
+    let attach_public_count = cmds
+        .iter()
+        .filter(|c| {
+            c.method == "Target.attachToTarget" && c.params["targetId"] == json!("T_PUBLIC")
+        })
+        .count();
+    assert_eq!(
+        attach_public_count, 1,
+        "2nd client existing-target sync must attach exactly once"
+    );
+
+    // Now simulate a brand-new tab auto-attaching from Chrome.
+    upstream.push_event(json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "S_AUTO_NEW",
+            "targetInfo": {
+                "targetId": "T_NEW",
+                "type": "page",
+                "title": "New Tab",
+                "url": "https://example.org/new"
+            },
+            "waitingForDebugger": false
+        }
+    }));
+
+    let ev_a = ws_next_json(&mut client_a).await;
+    let ev_b = ws_next_json(&mut client_b).await;
+    assert_eq!(ev_a["method"], "Target.attachedToTarget");
+    assert_eq!(ev_b["method"], "Target.attachedToTarget");
+    let sid_a2 = ev_a["params"]["sessionId"].as_str().unwrap().to_string();
+    let sid_b2 = ev_b["params"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(sid_a2, "S_AUTO_NEW");
+    assert_ne!(sid_a2, sid_b2);
+
+    // Wait and assert ZERO infinite attach storm: exactly 1 fan-out Target.attachToTarget for T_NEW.
+    sleep(Duration::from_millis(150)).await;
+    let attach_new_count = upstream
+        .commands()
+        .iter()
+        .filter(|c| c.method == "Target.attachToTarget" && c.params["targetId"] == json!("T_NEW"))
+        .count();
+    assert_eq!(
+        attach_new_count, 1,
+        "auto-attach fanout must attach exactly once per sibling client"
+    );
+
+    // Verify neither client received spurious duplicate Target.attachedToTarget events.
+    assert!(timeout(Duration::from_millis(100), client_a.next())
+        .await
+        .is_err());
+    assert!(timeout(Duration::from_millis(100), client_b.next())
+        .await
+        .is_err());
+
+    // Disconnecting Client A must detach ONLY Client A's sessions, keeping Client B's intact.
+    let _ = client_a.close(None).await;
+    drop(client_a);
+
+    let mut detached_a_all = false;
+    for _ in 0..40 {
+        let cmds = upstream.commands();
+        let d1 = cmds.iter().any(|c| {
+            c.method == "Target.detachFromTarget" && c.params["sessionId"] == json!(sid_a1)
+        });
+        let d2 = cmds.iter().any(|c| {
+            c.method == "Target.detachFromTarget" && c.params["sessionId"] == json!(sid_a2)
+        });
+        if d1 && d2 {
+            detached_a_all = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(detached_a_all);
+    let cmds = upstream.commands();
+    assert!(!cmds.iter().any(|c| {
+        c.method == "Target.detachFromTarget"
+            && (c.params["sessionId"] == json!(sid_b1) || c.params["sessionId"] == json!(sid_b2))
+    }));
+
+    // Client B can still evaluate on both of its sessions.
+    let eval_b = ws_send_recv(
+        &mut client_b,
+        json!({
+            "id": 99,
+            "sessionId": sid_b2,
+            "method": "Runtime.evaluate",
+            "params": { "expression": "b-ok" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        eval_b["result"]["result"]["value"],
+        format!("b-ok@Some(\"{sid_b2}\")")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_get_and_discovery_work_against_keep_alive_http_servers() {
+    // Reproduces Chromium/Brave DevToolsHttpHandler (net::HttpServer), which sends
+    // Content-Length (or Transfer-Encoding: chunked) and keeps the TCP socket open.
+    let upstream_ws = MockUpstream::start(default_targets(), false).await;
+    let ws_url = upstream_ws.ws_url.clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let keepalive_port = listener.local_addr().unwrap().port();
+    let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = done_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let ws_url = ws_url.clone();
+                    let mut conn_done = done_rx.clone();
+                    tokio::spawn(async move {
+                        let Ok(req) = read_http_request(&mut stream).await else { return };
+                        if req.path == "/json/version" {
+                            let body = json!({
+                                "Browser": "KeepAliveChrome/136.0",
+                                "Protocol-Version": "1.3",
+                                "webSocketDebuggerUrl": ws_url,
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        } else if req.path == "/chunked" {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
+                        // Deliberately keep socket open until test signals shutdown!
+                        let _ = conn_done.changed().await;
+                    });
+                }
+            }
+        }
+    });
+
+    // 1. Discovery over HTTP against keep-alive Content-Length server must succeed quickly.
+    let conn = timeout(
+        Duration::from_secs(2),
+        discover_and_connect(
+            Some(&format!("http://127.0.0.1:{keepalive_port}")),
+            None,
+            "",
+        ),
+    )
+    .await
+    .expect("keep-alive /json/version discovery must not hang")
+    .expect("discovery should succeed");
+    assert_eq!(conn.upstream_url, upstream_ws.ws_url);
+    assert_eq!(
+        conn.initial_version.unwrap().browser,
+        "KeepAliveChrome/136.0"
+    );
+
+    // 2. Chunked keep-alive HTTP response must also return immediately without EOF.
+    let chunked = timeout(
+        Duration::from_secs(2),
+        http_get(
+            &format!("http://127.0.0.1:{keepalive_port}/chunked"),
+            &[],
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("keep-alive chunked response must not hang")
+    .expect("chunked http_get should succeed");
+    assert_eq!(chunked.status, 200);
+    assert_eq!(chunked.body, br#"{"ok":true}"#);
+
+    let _ = done_tx.send(true);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn target_id_only_detach_and_send_message_are_blocked() {
+    let upstream = MockUpstream::start(default_targets(), false).await;
+    let server = start_mux(
+        &upstream,
+        None,
+        false,
+        false,
+        UrlFilter::default(),
+        Arc::new(AuditLogger::disabled()),
+        StateFileConfig::Disabled,
+    )
+    .await;
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/browser", server.port());
+    let (mut client_a, _) = connect_async(&ws_url).await.unwrap();
+    let (mut client_b, _) = connect_async(&ws_url).await.unwrap();
+
+    let sid_a = ws_send_recv(
+        &mut client_a,
+        json!({
+            "id": 1,
+            "method": "Target.attachToTarget",
+            "params": { "targetId": "T_PUBLIC", "flatten": true }
+        }),
+    )
+    .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Client B tries deprecated targetId-only detach and sendMessageToTarget without sessionId.
+    let detach_bypass = ws_send_recv(
+        &mut client_b,
+        json!({
+            "id": 10,
+            "method": "Target.detachFromTarget",
+            "params": { "targetId": "T_PUBLIC" }
+        }),
+    )
+    .await;
+    assert!(
+        detach_bypass.get("error").is_some(),
+        "targetId-only Target.detachFromTarget must be rejected"
+    );
+
+    let send_bypass = ws_send_recv(
+        &mut client_b,
+        json!({
+            "id": 11,
+            "method": "Target.sendMessageToTarget",
+            "params": { "targetId": "T_PUBLIC", "message": "{\"id\":1,\"method\":\"Page.reload\"}" }
+        }),
+    )
+    .await;
+    assert!(
+        send_bypass.get("error").is_some(),
+        "targetId-only Target.sendMessageToTarget must be rejected"
+    );
+
+    let cmds = upstream.commands();
+    assert!(!cmds.iter().any(|c| c.method == "Target.detachFromTarget"));
+    assert!(!cmds
+        .iter()
+        .any(|c| c.method == "Target.sendMessageToTarget"));
+
+    // Client A's session still works.
+    let eval_a = ws_send_recv(
+        &mut client_a,
+        json!({
+            "id": 2,
+            "sessionId": sid_a,
+            "method": "Runtime.evaluate",
+            "params": { "expression": "intact" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        eval_a["result"]["result"]["value"],
+        format!("intact@Some(\"{sid_a}\")")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn url_filter_edge_cases_fail_closed_prune_stale_preserve_session_and_parent_detach() {
+    let upstream = MockUpstream::start(default_targets(), true).await;
+    let filter = UrlFilter::new(&[], &[r"bank\.example\.com".into()]).unwrap();
+    let server = start_mux(
+        &upstream,
+        None,
+        false,
+        false,
+        filter,
+        Arc::new(AuditLogger::disabled()),
+        StateFileConfig::Disabled,
+    )
+    .await;
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/browser", server.port());
+    let (mut client_a, _) = connect_async(&ws_url).await.unwrap();
+    let (mut client_b, _) = connect_async(&ws_url).await.unwrap();
+
+    // 1. Attach to T_PUBLIC -> gets sid_a.
+    let sid_a = ws_send_recv(
+        &mut client_a,
+        json!({
+            "id": 1,
+            "method": "Target.attachToTarget",
+            "params": { "targetId": "T_PUBLIC", "flatten": true }
+        }),
+    )
+    .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Session-scoped locally rejected command preserves sessionId on the error response.
+    let _ = ws_send_recv(
+        &mut client_a,
+        json!({ "id": 2, "method": "Target.getTargets" }),
+    )
+    .await;
+    let err_with_sid = ws_send_recv(
+        &mut client_a,
+        json!({
+            "id": 3,
+            "sessionId": sid_a,
+            "method": "Target.closeTarget",
+            "params": { "targetId": "T_BANK" }
+        }),
+    )
+    .await;
+    assert!(err_with_sid.get("error").is_some());
+    assert_eq!(
+        err_with_sid.get("sessionId").and_then(Value::as_str),
+        Some(sid_a.as_str()),
+        "locally synthesized error must preserve client sessionId"
+    );
+
+    // 3. Fail closed if PreAttachCheck's Target.getTargets returns an error.
+    upstream.set_fail_get_targets(true);
+    let attach_err = ws_send_recv(
+        &mut client_a,
+        json!({
+            "id": 4,
+            "method": "Target.attachToTarget",
+            "params": { "targetId": "T_PUBLIC", "flatten": true }
+        }),
+    )
+    .await;
+    assert!(
+        attach_err.get("error").is_some(),
+        "PreAttachCheck must fail closed when Target.getTargets errors"
+    );
+    upstream.set_fail_get_targets(false);
+
+    // 4. Target navigates to excluded URL right as Target.attachedToTarget arrives before the
+    // Target.attachToTarget response -> mux detaches it AND returns JSON-RPC error instead of a
+    // detached sessionId.
+    upstream.set_attach_url_override(Some((
+        "T_PUBLIC".into(),
+        "https://bank.example.com/raced".into(),
+    )));
+    let raced_attach = ws_send_recv(
+        &mut client_b,
+        json!({
+            "id": 5,
+            "method": "Target.attachToTarget",
+            "params": { "targetId": "T_PUBLIC", "flatten": true }
+        }),
+    )
+    .await;
+    assert!(
+        raced_attach.get("error").is_some(),
+        "raced attach whose attachedToTarget URL is excluded must return error, got: {raced_attach}"
+    );
+    upstream.set_attach_url_override(None);
+
+    // 5. URL-filtered child session attached inside a page session detaches using parent sessionId.
+    upstream.push_event(json!({
+        "sessionId": sid_a,
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "S_CHILD_BLOCKED",
+            "targetInfo": {
+                "targetId": "T_CHILD_IFRAME",
+                "type": "iframe",
+                "title": "Bank Frame",
+                "url": "https://bank.example.com/embed"
+            },
+            "waitingForDebugger": false
+        }
+    }));
+    let mut detached_with_parent = false;
+    for _ in 0..40 {
+        if upstream.commands().iter().any(|c| {
+            c.method == "Target.detachFromTarget"
+                && c.params["sessionId"] == json!("S_CHILD_BLOCKED")
+                && c.session_id.as_deref() == Some(sid_a.as_str())
+        }) {
+            detached_with_parent = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        detached_with_parent,
+        "child blocked session detach must carry parent top-level sessionId"
+    );
+
+    // 6. Removed targets are pruned on unfiltered Target.getTargets so later setDiscoverTargets
+    // clients do not receive closed tabs.
+    upstream.set_targets(vec![MockTarget {
+        target_id: "T_SURVIVOR".into(),
+        target_type: "page".into(),
+        title: "Survivor".into(),
+        url: "https://docs.example.com/alive".into(),
+    }]);
+    let _ = ws_send_recv(
+        &mut client_a,
+        json!({ "id": 6, "method": "Target.getTargets" }),
+    )
+    .await;
+    let _ = ws_send_recv(
+        &mut client_a,
+        json!({ "id": 7, "method": "Target.setDiscoverTargets", "params": { "discover": true } }),
+    )
+    .await;
+    client_b
+        .send(Message::Text(
+            json!({
+                "id": 8,
+                "method": "Target.setDiscoverTargets",
+                "params": { "discover": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let mut synthesized_ids = Vec::new();
+    loop {
+        let msg = ws_next_json(&mut client_b).await;
+        if msg.get("method").and_then(Value::as_str) == Some("Target.targetCreated") {
+            synthesized_ids.push(
+                msg["params"]["targetInfo"]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        } else if msg.get("id") == Some(&json!(8)) {
+            break;
+        }
+    }
+    assert_eq!(synthesized_ids, vec!["T_SURVIVOR"]);
+
+    // 7. Bare LF/CR inside HTTP header value is rejected with 400 Bad Request.
+    let port = server.port();
+    let (bad_hdr_status, _) = raw_http_request(
+        server.addr(),
+        &format!(
+            "GET /cdp-mux/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: foo\nbar\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(bad_hdr_status, 400);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_relative_state_file_works_without_chmodding_cwd() {
+    let bin = env!("CARGO_BIN_EXE_cdp-mux");
+    let upstream = MockUpstream::start(default_targets(), false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cdp-mux-rel-state-{}",
+        security::generate_token().unwrap()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut child = Command::new(bin)
+        .current_dir(&tmp_dir)
+        .args([
+            "--foreground",
+            "--port",
+            "0",
+            "--chrome",
+            &upstream.ws_url,
+            "--state-file",
+            "relative-state.json",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn cdp-mux with relative --state-file");
+
+    let expected_state = tmp_dir.join("relative-state.json");
+    let mut ready = false;
+    for _ in 0..60 {
+        if expected_state.exists() {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "relative --state-file must be created cleanly");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&expected_state).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755, "working directory perms must stay intact");
+        assert_eq!(file_mode, 0o600, "state file must still be 0600");
+    }
+
+    upstream.force_close();
+    let _ = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap();
+    assert!(!expected_state.exists());
     let _ = fs::remove_dir_all(&tmp_dir);
 }

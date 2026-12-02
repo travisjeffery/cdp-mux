@@ -263,8 +263,15 @@ enum ClientRequestKind {
     DetachFromTarget { session_id: Option<String> },
     CreateBrowserContext,
     DisposeBrowserContext { browser_context_id: Option<String> },
-    GetTargets,
+    GetTargets { unfiltered: bool },
     GetTargetInfo,
+}
+
+struct AutoAttachSyncGroup {
+    client_id: ClientId,
+    client_label: String,
+    original_id: Value,
+    remaining: usize,
 }
 
 enum PendingRequest {
@@ -284,6 +291,8 @@ enum PendingRequest {
         client_label: String,
         original_id: Value,
         target_id: String,
+        session_id: Option<String>,
+        strip_session_id: Option<String>,
         request_map: Map<String, Value>,
         orphaned: bool,
     },
@@ -303,10 +312,20 @@ enum PendingRequest {
         outbound: mpsc::Sender<String>,
         reply: oneshot::Sender<Result<ClientId, String>>,
     },
+    AutoAttachSyncExisting {
+        client_id: ClientId,
+        client_label: String,
+        original_id: Value,
+        target_filter: Option<Vec<Value>>,
+        orphaned: bool,
+    },
     AutoAttachFanout {
         client_id: ClientId,
+        target_id: String,
         target_info: Value,
         waiting_for_debugger: bool,
+        event_delivered: bool,
+        sync_group_id: Option<u64>,
     },
     InternalNoop,
 }
@@ -330,9 +349,13 @@ struct MuxActor {
     started_at: Instant,
     next_upstream_id: u64,
     next_client_id: u64,
+    next_sync_group_id: u64,
     clients: HashMap<ClientId, ClientState>,
     pending: HashMap<u64, PendingRequest>,
     pending_attaches: HashMap<String, VecDeque<(u64, ClientId)>>,
+    auto_attach_sync_groups: HashMap<u64, AutoAttachSyncGroup>,
+    suppressed_attached_events: HashSet<String>,
+    blocked_detached_sessions: HashSet<String>,
     session_owners: HashMap<String, ClientId>,
     browser_context_owners: HashMap<String, ClientId>,
     focus_emulation_sent: HashSet<String>,
@@ -357,9 +380,13 @@ impl MuxActor {
             started_at: Instant::now(),
             next_upstream_id: 1,
             next_client_id: 1,
+            next_sync_group_id: 1,
             clients: HashMap::new(),
             pending: HashMap::new(),
             pending_attaches: HashMap::new(),
+            auto_attach_sync_groups: HashMap::new(),
+            suppressed_attached_events: HashSet::new(),
+            blocked_detached_sessions: HashSet::new(),
             session_owners: HashMap::new(),
             browser_context_owners: HashMap::new(),
             focus_emulation_sent: HashSet::new(),
@@ -856,31 +883,60 @@ impl MuxActor {
                     return Ok(());
                 }
                 self.upstream_auto_attach_enabled = false;
+            } else if self.upstream_auto_attach_enabled {
+                // Upstream auto-attach is already active for an earlier client. Do not send a
+                // duplicate browser-level Target.setAutoAttach upstream; instead enumerate live
+                // targets and attach isolated flat sessions for this client before answering OK.
+                let target_filter = map
+                    .get("params")
+                    .and_then(|p| p.get("filter"))
+                    .and_then(Value::as_array)
+                    .cloned();
+                self.send_internal(
+                    "Target.getTargets",
+                    json!({}),
+                    None,
+                    PendingRequest::AutoAttachSyncExisting {
+                        client_id,
+                        client_label,
+                        original_id,
+                        target_filter,
+                        orphaned: false,
+                    },
+                )
+                .await?;
+                return Ok(());
             } else {
                 self.upstream_auto_attach_enabled = true;
             }
         }
 
-        // Validate ownership on legacy Target.sendMessageToTarget params.sessionId.
+        let reply_sid = if strip_session_id.is_some() {
+            None
+        } else {
+            session_id.as_deref()
+        };
+
+        // Require a client-owned sessionId on Target.sendMessageToTarget (blocks targetId-only bypass).
         if method == "Target.sendMessageToTarget" {
-            if let Some(sid) = map
+            let param_sid = map
                 .get("params")
                 .and_then(|p| p.get("sessionId"))
-                .and_then(Value::as_str)
-            {
-                if self.session_owners.get(sid) != Some(&client_id) {
-                    let err_msg = "Session not found or not owned by client";
-                    self.config.audit.log(
-                        &client_label,
-                        &method,
-                        target_id_param.as_deref(),
-                        Some(sid),
-                        false,
-                        Some(err_msg),
-                    );
-                    self.send_client_error(client_id, original_id, None, -32000, err_msg);
-                    return Ok(());
-                }
+                .and_then(Value::as_str);
+            let authorized =
+                param_sid.is_some_and(|sid| self.session_owners.get(sid) == Some(&client_id));
+            if !authorized {
+                let err_msg = "Session not found or not owned by client";
+                self.config.audit.log(
+                    &client_label,
+                    &method,
+                    target_id_param.as_deref(),
+                    param_sid.or(session_id.as_deref()),
+                    false,
+                    Some(err_msg),
+                );
+                self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
+                return Ok(());
             }
         }
 
@@ -902,14 +958,14 @@ impl MuxActor {
                             false,
                             Some(err_msg),
                         );
-                        self.send_client_error(client_id, original_id, None, -32000, err_msg);
+                        self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
                         return Ok(());
                     }
                 }
             }
         }
 
-        // Validate ownership on Target.detachFromTarget params.sessionId.
+        // Require a client-owned sessionId on Target.detachFromTarget (blocks targetId-only bypass).
         if method == "Target.detachFromTarget" {
             let detach_sid = map
                 .get("params")
@@ -917,20 +973,21 @@ impl MuxActor {
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .or_else(|| session_id.clone());
-            if let Some(ref sid) = detach_sid {
-                if self.session_owners.get(sid) != Some(&client_id) {
-                    let err_msg = "Session not found or not owned by client";
-                    self.config.audit.log(
-                        &client_label,
-                        &method,
-                        target_id_param.as_deref(),
-                        Some(sid.as_str()),
-                        false,
-                        Some(err_msg),
-                    );
-                    self.send_client_error(client_id, original_id, None, -32000, err_msg);
-                    return Ok(());
-                }
+            let authorized = detach_sid
+                .as_deref()
+                .is_some_and(|sid| self.session_owners.get(sid) == Some(&client_id));
+            if !authorized {
+                let err_msg = "Session not found or not owned by client";
+                self.config.audit.log(
+                    &client_label,
+                    &method,
+                    target_id_param.as_deref(),
+                    detach_sid.as_deref(),
+                    false,
+                    Some(err_msg),
+                );
+                self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
+                return Ok(());
             }
         }
 
@@ -952,7 +1009,7 @@ impl MuxActor {
                             false,
                             Some(err_msg),
                         );
-                        self.send_client_error(client_id, original_id, None, -32000, err_msg);
+                        self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
                         return Ok(());
                     }
                 }
@@ -973,6 +1030,8 @@ impl MuxActor {
                         client_label,
                         original_id,
                         target_id: tid.clone(),
+                        session_id,
+                        strip_session_id,
                         request_map: map,
                         orphaned: false,
                     },
@@ -1033,7 +1092,13 @@ impl MuxActor {
                     browser_context_id: ctx_id,
                 }
             }
-            "Target.getTargets" => ClientRequestKind::GetTargets,
+            "Target.getTargets" => {
+                let unfiltered = map
+                    .get("params")
+                    .and_then(|p| p.get("filter"))
+                    .is_none_or(Value::is_null);
+                ClientRequestKind::GetTargets { unfiltered }
+            }
             "Target.getTargetInfo" => ClientRequestKind::GetTargetInfo,
             _ => ClientRequestKind::Normal,
         };
@@ -1117,7 +1182,7 @@ impl MuxActor {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                self.ingest_target_list(&target_infos);
+                self.replace_target_list(&target_infos);
 
                 let list: Vec<Value> = target_infos
                     .iter()
@@ -1142,12 +1207,17 @@ impl MuxActor {
                 Ok(())
             }
             PendingRequest::CheckTargetAllowed { target_id, reply } => {
+                if msg.get("error").is_some() {
+                    // Fail closed if target lookup failed while URL filters are active.
+                    let _ = reply.send(false);
+                    return Ok(());
+                }
                 if let Some(infos) = msg
                     .get("result")
                     .and_then(|r| r.get("targetInfos"))
                     .and_then(Value::as_array)
                 {
-                    self.ingest_target_list(infos);
+                    self.replace_target_list(infos);
                 }
                 let allowed = self
                     .known_targets
@@ -1203,43 +1273,154 @@ impl MuxActor {
                 }
                 Ok(())
             }
+            PendingRequest::AutoAttachSyncExisting {
+                client_id,
+                client_label,
+                original_id,
+                target_filter,
+                orphaned,
+            } => {
+                if let Some(err) = msg.get("error") {
+                    let err_msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upstream Target.getTargets failed");
+                    self.config.audit.log(
+                        &client_label,
+                        "Target.setAutoAttach",
+                        None,
+                        None,
+                        false,
+                        Some(err_msg),
+                    );
+                    if !orphaned && self.clients.contains_key(&client_id) {
+                        self.send_client_error(client_id, original_id, None, -32000, err_msg);
+                    }
+                    return Ok(());
+                }
+
+                let target_infos = msg
+                    .get("result")
+                    .and_then(|r| r.get("targetInfos"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.replace_target_list(&target_infos);
+
+                if orphaned || !self.clients.contains_key(&client_id) {
+                    return Ok(());
+                }
+
+                let attachable: Vec<(TargetRecord, Value)> = target_infos
+                    .into_iter()
+                    .filter_map(|raw| TargetRecord::from_value(&raw).map(|rec| (rec, raw)))
+                    .filter(|(rec, _)| {
+                        self.config.url_filter.is_allowed(&rec.url)
+                            && matches_cdp_target_filter(&rec.target_type, target_filter.as_deref())
+                            && rec.browser_context_id.as_deref().is_none_or(|ctx_id| {
+                                self.browser_context_owners
+                                    .get(ctx_id)
+                                    .is_none_or(|&owner| owner == client_id)
+                            })
+                    })
+                    .collect();
+
+                if attachable.is_empty() {
+                    self.config.audit.log(
+                        &client_label,
+                        "Target.setAutoAttach",
+                        None,
+                        None,
+                        true,
+                        None,
+                    );
+                    self.send_client_ok(client_id, original_id, None, json!({}));
+                    return Ok(());
+                }
+
+                let sync_group_id = self.next_sync_group_id;
+                self.next_sync_group_id += 1;
+                self.auto_attach_sync_groups.insert(
+                    sync_group_id,
+                    AutoAttachSyncGroup {
+                        client_id,
+                        client_label,
+                        original_id,
+                        remaining: attachable.len(),
+                    },
+                );
+
+                for (rec, raw_info) in attachable {
+                    self.send_auto_attach_fanout(
+                        client_id,
+                        rec.target_id,
+                        raw_info,
+                        false,
+                        Some(sync_group_id),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
             PendingRequest::AutoAttachFanout {
                 client_id,
+                target_id,
                 target_info,
                 waiting_for_debugger,
+                event_delivered,
+                sync_group_id,
             } => {
-                let Some(session_id) = msg
+                self.remove_pending_attach(&target_id, upstream_id);
+
+                if let Some(session_id) = msg
                     .get("result")
                     .and_then(|r| r.get("sessionId"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
-                else {
-                    return Ok(());
-                };
-                if !self.clients.contains_key(&client_id) {
-                    self.send_internal(
-                        "Target.detachFromTarget",
-                        json!({ "sessionId": session_id }),
-                        None,
-                        PendingRequest::InternalNoop,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                self.register_session(client_id, &session_id);
-                let tid = target_info.get("targetId").and_then(Value::as_str);
-                self.maybe_send_focus_emulation(&session_id, tid).await?;
-                self.deliver_to_client(
-                    client_id,
-                    &json!({
-                        "method": "Target.attachedToTarget",
-                        "params": {
-                            "sessionId": session_id,
-                            "targetInfo": target_info,
-                            "waitingForDebugger": waiting_for_debugger
+                {
+                    let was_blocked_event = self.blocked_detached_sessions.remove(&session_id);
+                    let is_excluded = self.config.url_filter.is_active()
+                        && self
+                            .known_targets
+                            .get(&target_id)
+                            .is_some_and(|r| !self.config.url_filter.is_allowed(&r.url));
+
+                    if was_blocked_event || is_excluded {
+                        if !was_blocked_event {
+                            self.detach_blocked_session(&session_id, None, false)
+                                .await?;
                         }
-                    }),
-                );
+                    } else if !self.clients.contains_key(&client_id) {
+                        self.unregister_session(&session_id);
+                        self.send_internal(
+                            "Target.detachFromTarget",
+                            json!({ "sessionId": session_id }),
+                            None,
+                            PendingRequest::InternalNoop,
+                        )
+                        .await?;
+                    } else if !event_delivered {
+                        self.register_session(client_id, &session_id);
+                        self.maybe_send_focus_emulation(&session_id, Some(&target_id))
+                            .await?;
+                        self.suppressed_attached_events.insert(session_id.clone());
+                        self.deliver_to_client(
+                            client_id,
+                            &json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "targetInfo": target_info,
+                                    "waitingForDebugger": waiting_for_debugger
+                                }
+                            }),
+                        );
+                    }
+                }
+
+                if let Some(group_id) = sync_group_id {
+                    self.complete_auto_attach_sync_step(group_id);
+                }
                 Ok(())
             }
             PendingRequest::PreAttachCheck {
@@ -1247,15 +1428,37 @@ impl MuxActor {
                 client_label,
                 original_id,
                 target_id,
+                session_id,
+                strip_session_id,
                 request_map,
                 orphaned,
             } => {
+                let reply_sid = if strip_session_id.is_some() {
+                    None
+                } else {
+                    session_id.as_deref()
+                };
+                if msg.get("error").is_some() {
+                    let err_msg = "Target URL verification failed";
+                    self.config.audit.log(
+                        &client_label,
+                        "Target.attachToTarget",
+                        Some(&target_id),
+                        session_id.as_deref(),
+                        false,
+                        Some(err_msg),
+                    );
+                    if !orphaned && self.clients.contains_key(&client_id) {
+                        self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
+                    }
+                    return Ok(());
+                }
                 if let Some(infos) = msg
                     .get("result")
                     .and_then(|r| r.get("targetInfos"))
                     .and_then(Value::as_array)
                 {
-                    self.ingest_target_list(infos);
+                    self.replace_target_list(infos);
                 }
                 if orphaned || !self.clients.contains_key(&client_id) {
                     return Ok(());
@@ -1267,18 +1470,14 @@ impl MuxActor {
                             &client_label,
                             "Target.attachToTarget",
                             Some(&target_id),
-                            None,
+                            session_id.as_deref(),
                             false,
                             Some(err_msg),
                         );
-                        self.send_client_error(client_id, original_id, None, -32000, err_msg);
+                        self.send_client_error(client_id, original_id, reply_sid, -32000, err_msg);
                         return Ok(());
                     }
                 }
-                let session_id = request_map
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
                 self.forward_client_request(
                     client_id,
                     client_label,
@@ -1286,7 +1485,7 @@ impl MuxActor {
                     "Target.attachToTarget".into(),
                     Some(target_id),
                     session_id,
-                    None,
+                    strip_session_id,
                     request_map,
                 )
                 .await
@@ -1324,12 +1523,53 @@ impl MuxActor {
                             .map(ToString::to_string)
                         {
                             audit_session_id = Some(new_sid.clone());
+                            let was_blocked_event = self.blocked_detached_sessions.remove(&new_sid);
+                            let is_excluded = self.config.url_filter.is_active()
+                                && tid
+                                    .as_deref()
+                                    .and_then(|t| self.known_targets.get(t))
+                                    .is_some_and(|r| !self.config.url_filter.is_allowed(&r.url));
+                            if was_blocked_event || is_excluded {
+                                self.unregister_session(&new_sid);
+                                if !was_blocked_event {
+                                    self.detach_blocked_session(
+                                        &new_sid,
+                                        session_id.as_deref(),
+                                        false,
+                                    )
+                                    .await?;
+                                }
+                                let err_msg = "Target is blocked by URL filter";
+                                self.config.audit.log(
+                                    &client_label,
+                                    &method,
+                                    target_id.as_deref(),
+                                    Some(new_sid.as_str()),
+                                    false,
+                                    Some(err_msg),
+                                );
+                                if !orphaned && self.clients.contains_key(&client_id) {
+                                    let reply_sid = if strip_session_id.is_some() {
+                                        None
+                                    } else {
+                                        session_id.as_deref()
+                                    };
+                                    self.send_client_error(
+                                        client_id,
+                                        original_id,
+                                        reply_sid,
+                                        -32000,
+                                        err_msg,
+                                    );
+                                }
+                                return Ok(());
+                            }
                             if orphaned || !self.clients.contains_key(&client_id) {
                                 self.unregister_session(&new_sid);
                                 self.send_internal(
                                     "Target.detachFromTarget",
                                     json!({ "sessionId": new_sid }),
-                                    None,
+                                    session_id.as_deref(),
                                     PendingRequest::InternalNoop,
                                 )
                                 .await?;
@@ -1382,13 +1622,17 @@ impl MuxActor {
                             }
                         }
                     }
-                    ClientRequestKind::GetTargets => {
+                    ClientRequestKind::GetTargets { unfiltered } => {
                         if let Some(infos) = msg
                             .get_mut("result")
                             .and_then(|r| r.get_mut("targetInfos"))
                             .and_then(Value::as_array_mut)
                         {
-                            self.ingest_target_list(infos);
+                            if unfiltered {
+                                self.replace_target_list(infos);
+                            } else {
+                                self.ingest_target_list(infos);
+                            }
                             if self.config.url_filter.is_active() {
                                 infos.retain(|item| {
                                     item.get("url")
@@ -1415,10 +1659,15 @@ impl MuxActor {
                                         Some(err_msg),
                                     );
                                     if !orphaned && self.clients.contains_key(&client_id) {
+                                        let reply_sid = if strip_session_id.is_some() {
+                                            None
+                                        } else {
+                                            session_id.as_deref()
+                                        };
                                         self.send_client_error(
                                             client_id,
                                             original_id,
-                                            None,
+                                            reply_sid,
                                             -32000,
                                             err_msg,
                                         );
@@ -1493,7 +1742,9 @@ impl MuxActor {
                                 .and_then(|p| p.get("waitingForDebugger"))
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            self.detach_blocked_session(&child_sid, waiting).await?;
+                            self.blocked_detached_sessions.insert(child_sid.clone());
+                            self.detach_blocked_session(&child_sid, Some(sid.as_str()), waiting)
+                                .await?;
                             return Ok(());
                         }
                     }
@@ -1581,48 +1832,86 @@ impl MuxActor {
                 // If URL filter excludes this target, detach upstream immediately and suppress event.
                 if let Some(ref rec) = target_rec {
                     if !self.config.url_filter.is_allowed(&rec.url) {
-                        self.detach_blocked_session(&child_sid, waiting).await?;
+                        if let Some(queue) = self.pending_attaches.get_mut(&rec.target_id) {
+                            if queue.pop_front().is_some() {
+                                self.blocked_detached_sessions.insert(child_sid.clone());
+                            }
+                            if queue.is_empty() {
+                                self.pending_attaches.remove(&rec.target_id);
+                            }
+                        }
+                        self.detach_blocked_session(&child_sid, None, waiting)
+                            .await?;
                         return Ok(());
                     }
                 }
 
                 // 1. Already owned (response arrived before event).
                 if let Some(&owner) = self.session_owners.get(&child_sid) {
+                    if self.suppressed_attached_events.remove(&child_sid) {
+                        return Ok(());
+                    }
                     if self.is_browser_client(owner) {
                         self.deliver_to_client(owner, &msg);
                     }
                     return Ok(());
                 }
 
-                // 2. Matches a pending explicit Target.attachToTarget (event arrived before response).
+                // 2. Matches a pending Target.attachToTarget (explicit, page, or auto-attach fanout).
                 if let Some(ref rec) = target_rec {
                     if let Some(queue) = self.pending_attaches.get_mut(&rec.target_id) {
                         if let Some((upstream_id, client_id)) = queue.pop_front() {
                             if queue.is_empty() {
                                 self.pending_attaches.remove(&rec.target_id);
                             }
-                            let is_orphaned = matches!(
-                                self.pending.get(&upstream_id),
-                                Some(PendingRequest::Client { orphaned: true, .. })
-                            );
-                            if is_orphaned || !self.clients.contains_key(&client_id) {
-                                // Only detach if it's not a PageAttach (which registers on response).
-                                if !matches!(
-                                    self.pending.get(&upstream_id),
-                                    Some(PendingRequest::PageAttach { .. })
-                                ) {
-                                    self.detach_blocked_session(&child_sid, waiting).await?;
+                            match self.pending.get_mut(&upstream_id) {
+                                Some(PendingRequest::PageAttach { .. }) => {
+                                    // PageAttach completes ownership registration on its response.
                                     return Ok(());
                                 }
-                            } else {
-                                self.register_session(client_id, &child_sid);
-                                self.maybe_send_focus_emulation(&child_sid, Some(&rec.target_id))
+                                Some(PendingRequest::AutoAttachFanout {
+                                    event_delivered, ..
+                                }) => {
+                                    if !self.clients.contains_key(&client_id) {
+                                        self.detach_blocked_session(&child_sid, None, waiting)
+                                            .await?;
+                                        return Ok(());
+                                    }
+                                    *event_delivered = true;
+                                    self.register_session(client_id, &child_sid);
+                                    self.maybe_send_focus_emulation(
+                                        &child_sid,
+                                        Some(&rec.target_id),
+                                    )
                                     .await?;
-                                if self.is_browser_client(client_id) {
-                                    self.deliver_to_client(client_id, &msg);
+                                    if self.is_browser_client(client_id) {
+                                        self.deliver_to_client(client_id, &msg);
+                                    }
+                                    return Ok(());
+                                }
+                                Some(PendingRequest::Client { orphaned: true, .. }) => {
+                                    self.detach_blocked_session(&child_sid, None, waiting)
+                                        .await?;
+                                    return Ok(());
+                                }
+                                _ => {
+                                    if !self.clients.contains_key(&client_id) {
+                                        self.detach_blocked_session(&child_sid, None, waiting)
+                                            .await?;
+                                        return Ok(());
+                                    }
+                                    self.register_session(client_id, &child_sid);
+                                    self.maybe_send_focus_emulation(
+                                        &child_sid,
+                                        Some(&rec.target_id),
+                                    )
+                                    .await?;
+                                    if self.is_browser_client(client_id) {
+                                        self.deliver_to_client(client_id, &msg);
+                                    }
+                                    return Ok(());
                                 }
                             }
-                            return Ok(());
                         }
                     }
                 }
@@ -1661,22 +1950,20 @@ impl MuxActor {
                     // Give additional auto-attach clients their own isolated session on this target.
                     if let (Some(rec), Some(raw_info)) = (target_rec, target_info) {
                         for &other_cid in &auto_clients[1..] {
-                            self.send_internal(
-                                "Target.attachToTarget",
-                                json!({ "targetId": rec.target_id, "flatten": true }),
+                            self.send_auto_attach_fanout(
+                                other_cid,
+                                rec.target_id.clone(),
+                                raw_info.clone(),
+                                false,
                                 None,
-                                PendingRequest::AutoAttachFanout {
-                                    client_id: other_cid,
-                                    target_info: raw_info.clone(),
-                                    waiting_for_debugger: false,
-                                },
                             )
                             .await?;
                         }
                     }
                 } else {
                     // Nobody owns this session; detach so we don't leak upstream sessions.
-                    self.detach_blocked_session(&child_sid, waiting).await?;
+                    self.detach_blocked_session(&child_sid, None, waiting)
+                        .await?;
                 }
             }
             "Target.detachedFromTarget" => {
@@ -1738,9 +2025,64 @@ impl MuxActor {
         }
     }
 
+    async fn send_auto_attach_fanout(
+        &mut self,
+        client_id: ClientId,
+        target_id: String,
+        target_info: Value,
+        waiting_for_debugger: bool,
+        sync_group_id: Option<u64>,
+    ) -> Result<(), ()> {
+        let upstream_id = self
+            .send_internal(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+                PendingRequest::AutoAttachFanout {
+                    client_id,
+                    target_id: target_id.clone(),
+                    target_info,
+                    waiting_for_debugger,
+                    event_delivered: false,
+                    sync_group_id,
+                },
+            )
+            .await?;
+        self.pending_attaches
+            .entry(target_id)
+            .or_default()
+            .push_back((upstream_id, client_id));
+        Ok(())
+    }
+
+    fn complete_auto_attach_sync_step(&mut self, group_id: u64) {
+        let finished = if let Some(group) = self.auto_attach_sync_groups.get_mut(&group_id) {
+            group.remaining = group.remaining.saturating_sub(1);
+            group.remaining == 0
+        } else {
+            false
+        };
+        if finished {
+            if let Some(group) = self.auto_attach_sync_groups.remove(&group_id) {
+                self.config.audit.log(
+                    &group.client_label,
+                    "Target.setAutoAttach",
+                    None,
+                    None,
+                    true,
+                    None,
+                );
+                if self.clients.contains_key(&group.client_id) {
+                    self.send_client_ok(group.client_id, group.original_id, None, json!({}));
+                }
+            }
+        }
+    }
+
     async fn detach_blocked_session(
         &mut self,
         session_id: &str,
+        parent_session_id: Option<&str>,
         waiting_for_debugger: bool,
     ) -> Result<(), ()> {
         if waiting_for_debugger {
@@ -1756,7 +2098,7 @@ impl MuxActor {
         self.send_internal(
             "Target.detachFromTarget",
             json!({ "sessionId": session_id }),
-            None,
+            parent_session_id,
             PendingRequest::InternalNoop,
         )
         .await?;
@@ -1801,8 +2143,16 @@ impl MuxActor {
     }
 
     fn register_session(&mut self, client_id: ClientId, session_id: &str) {
-        self.session_owners
-            .insert(session_id.to_string(), client_id);
+        if let Some(prev_owner) = self
+            .session_owners
+            .insert(session_id.to_string(), client_id)
+        {
+            if prev_owner != client_id {
+                if let Some(prev_client) = self.clients.get_mut(&prev_owner) {
+                    prev_client.sessions.remove(session_id);
+                }
+            }
+        }
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.sessions.insert(session_id.to_string());
         }
@@ -1810,6 +2160,7 @@ impl MuxActor {
 
     fn unregister_session(&mut self, session_id: &str) -> Option<ClientId> {
         self.focus_emulation_sent.remove(session_id);
+        self.suppressed_attached_events.remove(session_id);
         let owner = self.session_owners.remove(session_id)?;
         if let Some(c) = self.clients.get_mut(&owner) {
             c.sessions.remove(session_id);
@@ -1834,6 +2185,16 @@ impl MuxActor {
         }
     }
 
+    fn replace_target_list(&mut self, target_infos: &[Value]) {
+        let mut next = HashMap::with_capacity(target_infos.len());
+        for item in target_infos {
+            if let Some(rec) = TargetRecord::from_value(item) {
+                next.insert(rec.target_id.clone(), rec);
+            }
+        }
+        self.known_targets = next;
+    }
+
     async fn cleanup_client(&mut self, client_id: ClientId) -> Result<(), ()> {
         // Mark in-flight requests from this client as orphaned so late-arriving
         // attach/createBrowserContext responses are cleanly detached/disposed upstream.
@@ -1853,9 +2214,18 @@ impl MuxActor {
                 } if *cid == client_id => {
                     *orphaned = true;
                 }
+                PendingRequest::AutoAttachSyncExisting {
+                    client_id: cid,
+                    orphaned,
+                    ..
+                } if *cid == client_id => {
+                    *orphaned = true;
+                }
                 _ => {}
             }
         }
+        self.auto_attach_sync_groups
+            .retain(|_, g| g.client_id != client_id);
 
         let Some(client) = self.clients.remove(&client_id) else {
             return Ok(());
@@ -1952,4 +2322,24 @@ impl MuxActor {
         obj.insert("error".into(), json!({ "code": code, "message": message }));
         self.deliver_to_client(client_id, &Value::Object(obj));
     }
+}
+
+/// Evaluate CDP `Target.TargetFilter` (`[{ type?, exclude? }]`) for browser-level auto-attach.
+fn matches_cdp_target_filter(target_type: &str, filter: Option<&[Value]>) -> bool {
+    let Some(entries) = filter else {
+        return target_type != "browser";
+    };
+    for entry in entries {
+        let matches_type = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == target_type);
+        if matches_type {
+            return !entry
+                .get("exclude")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+    }
+    false
 }

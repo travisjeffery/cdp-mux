@@ -84,10 +84,10 @@ impl RunningServer {
         };
         let (mux, mux_join) = spawn_mux(upstream.ws, upstream.initial_version, mux_cfg);
 
-        let resolved_state_file = match config.state_file {
-            StateFileConfig::Default => Some(default_state_path(bound_port)?),
-            StateFileConfig::Path(path) => Some(path),
-            StateFileConfig::Disabled => None,
+        let (resolved_state_file, enforce_dir_mode) = match config.state_file {
+            StateFileConfig::Default => (Some(default_state_path(bound_port)?), true),
+            StateFileConfig::Path(path) => (Some(path), false),
+            StateFileConfig::Disabled => (None, false),
         };
 
         if let Some(ref state_path) = resolved_state_file {
@@ -99,7 +99,7 @@ impl RunningServer {
                 token: config.token.clone(),
                 upstream_url: upstream_url.clone(),
             };
-            if let Err(err) = write_state_atomic(state_path, &state) {
+            if let Err(err) = write_state_atomic(state_path, &state, enforce_dir_mode) {
                 mux.shutdown().await;
                 let _ = mux_join.await;
                 return Err(err);
